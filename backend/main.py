@@ -15,9 +15,6 @@ FRONTEND_DIR = str(settings.FRONTEND_DIR)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # load trained models once at startup (not per-request)
-    from backend.inference import get_ranker
-    get_ranker()
     init_db()
     seed_from_csv()
     yield

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 from backend.schemas import RecommendRequest, RecommendResponse, Recommendation
-from backend.inference import get_ranker
+from backend.inference import get_ranker, LegacyModelUnavailableError
 from datetime import datetime, timezone
 
 router = APIRouter()
@@ -8,7 +8,10 @@ router = APIRouter()
 
 @router.post("/api/recommend", response_model=RecommendResponse)
 def recommend(req: RecommendRequest):
-    ranker = get_ranker()
+    try:
+        ranker = get_ranker()
+    except LegacyModelUnavailableError as e:
+        raise HTTPException(status_code=503, detail=str(e))
     try:
         recs = ranker.recommend(
             soil_type=req.soil_type, state=req.state, district=req.district,

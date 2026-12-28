@@ -43,6 +43,8 @@ def seed_from_csv(target_engine=None, session_factory=None):
         if db.query(SeasonLog).count() > 0:
             return
         path = settings.DATA_DIR / "farmer_seasons.csv"
+        if not path.is_file():
+            return
         df = pd.read_csv(path).fillna({"previous_crop": "",
                                        "profit_amount_rs_per_acre": None})
         rows = [SeasonLog(farmer_id=str(r["farmer_id"]),

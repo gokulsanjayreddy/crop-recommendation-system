@@ -19,17 +19,14 @@ cultivation, net profit per acre and a plain-language reason.
 We are migrating the crop recommendation system step by step from synthetic demo data to real, key-free public data for all of Andhra Pradesh, with history from 2010.
 
 - [x] **Chunk 01: Housekeeping & Configuration** - Branch `chunk-01-housekeeping`, `backend/config.py` using `pydantic-settings` (`DATABASE_URL`, `MODEL_DIR`, timeouts), `.env.example`, `.gitignore` entries for `.env` and local DB files, pytest test suite with FastAPI `TestClient` for `/api/meta` and `/api/recommend`.
-- [x] **Chunk 02: PostgreSQL & SQLAlchemy 2 Setup** - PostgreSQL 16 container via `docker-compose.yml`, `psycopg2-binary` driver, `backend/db.py` reading `DATABASE_URL` (default PostgreSQL, SQLite fallback for tests), idempotent CSV seeding of farmer history, and `/api/history` verification for both backends.
-- [x] **Chunk 03: Andhra Pradesh Spatial & Geocoding Grid** - Branch `chunk-03-spatial-grid`, `reference_points` table, Open-Meteo geocoding CLI (`python -m backend.ingest points`) resolving all 26 post-2022 district headquarters, `nearest_point` and `is_in_andhra_pradesh` bounding box helpers, and `GET /api/districts` endpoint.
-- [ ] **Chunk 04: ISRIC SoilGrids Integration** - Fetching real soil properties (pH, organic carbon, clay, sand) via key-free ISRIC SoilGrids REST API.
+- [x] **Chunk 02: PostgreSQL & SQLAlchemy 2 Setup** - PostgreSQL 16 container via `docker-compose.yml`, `psycopg2-binary` driver, `backend/db.py` reading `DATABASE_URL` (default PostgreSQL normalized to `postgresql+psycopg2://`, SQLite fallback for tests), idempotent CSV seeding of farmer history, and `/api/history` verification for both backends.
+- [x] **Chunk 03: Andhra Pradesh Spatial & Geocoding Grid** - Branch `chunk-03-spatial-grid`, `reference_points` table, Open-Meteo geocoding CLI (`python -m backend.ingest points`) resolving all 26 post-2022 district headquarters, `nearest_point` and `is_in_andhra_pradesh` helpers, and `GET /api/districts` endpoint.
+- [ ] **Chunk 04: ISRIC SoilGrids Integration** - Fetching real soil properties (pH, nitrogen, organic carbon, clay, sand) via key-free ISRIC SoilGrids REST API.
 - [x] **Chunk 05: Historical Climate Data (2010–Present)** - Historical climate series ingestion via Open-Meteo Archive / NASA POWER APIs.
-- [ ] **Chunk 06: Weather Forecasting Integration** - Ingesting upcoming seasonal weather forecasts via Open-Meteo Forecast API.
-- [ ] **Chunk 07: Market Price & Mandi Trends** - Ingestion of historical mandi prices and cost of cultivation for Andhra Pradesh crops.
-- [ ] **Chunk 08: Unified Feature Engineering Pipeline** - Transforming and merging real soil, climate, and mandi price data from 2010 into model features.
-- [ ] **Chunk 09: Model Retraining - Stage 1 (Agro-Climatic Suitability)** - Train and evaluate binary suitability model on real Andhra Pradesh data.
-- [ ] **Chunk 10: Model Retraining - Stage 2a (Yield Prediction)** - Train and evaluate yield regression model on Andhra Pradesh harvest history.
-- [ ] **Chunk 11: Model Retraining - Stage 2b (Market Price Forecasting)** - Train and evaluate price forecasting model on real mandi price trends.
-- [ ] **Chunk 12: End-to-End System Integration & UI Verification** - Full system verification, Andhra Pradesh district selector integration, and deployment validation.
+- [x] **Chunk 06: Weather Forecasting Integration** - Live & 16-day forecast ingestion via Open-Meteo Forecast API (`GET /api/live-weather`).
+- [ ] **Chunk 07: Unified Feature Engineering Pipeline** - Transforming and merging real soil and climate data from 2010 into seasonal features.
+- [ ] **Chunk 08: Crop Suitability Model (Andhra Pradesh)** - Rule-derived crop suitability labels for ~18 Andhra Pradesh crops and RandomForest classifier (`ml/train_real.py`).
+- [ ] **Chunk 09: Recommender v2, Frontend & Hardening** - `/api/v2/recommend`, AP-focused standalone frontend, NASA POWER fallback, `/api/sources`, and retiring synthetic pipeline to `legacy/`.
 
 ## Data exploration (generated charts)
 
@@ -117,8 +114,8 @@ docker compose down
 
 ### 2. Database Connection URL
 
-The database connection is configured via `DATABASE_URL` in `backend/config.py` and `backend/db.py`:
-- **Default (PostgreSQL):** `postgresql://postgres:postgres@localhost:5432/crop_db`
+The database connection is configured via `DATABASE_URL` in `backend/config.py` and `backend/db.py` (using `sqlalchemy>=2.0,<2.2`):
+- **Default (PostgreSQL):** `postgresql://postgres:postgres@localhost:5432/crop_db` (bare `postgres://` and `postgresql://` URLs are automatically normalized to `postgresql+psycopg2://`, while explicit driver URLs like `postgresql+psycopg://` are left unchanged)
 - **Fallback (SQLite):** `sqlite:///backend/app.db` (used automatically during `pytest`)
 
 To run the backend with SQLite instead of PostgreSQL:

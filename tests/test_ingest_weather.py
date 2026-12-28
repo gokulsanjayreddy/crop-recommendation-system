@@ -37,13 +37,21 @@ def make_mock_payload(dates, tmax, tmin, rain, humidity, et0=None, soil=None):
 
 
 @pytest.fixture(autouse=True)
-def fresh_db():
-    """Start with a fresh SQLite database for each test."""
-    from backend.db import Base
-    Base.metadata.drop_all(bind=engine)
-    Base.metadata.create_all(bind=engine)
+def fresh_db(tmp_path, monkeypatch):
+    """Start with an isolated SQLite database for each test."""
+    from sqlalchemy.orm import sessionmaker
+    from backend import db as db_mod
+    from backend.db import Base, create_db_engine
+
+    test_engine = create_db_engine(f"sqlite:///{(tmp_path / 'wx_test.db').as_posix()}")
+    TestSession = sessionmaker(bind=test_engine, autoflush=False)
+    monkeypatch.setattr(db_mod, "engine", test_engine)
+    monkeypatch.setattr(db_mod, "SessionLocal", TestSession)
+    monkeypatch.setattr("tests.test_ingest_weather.engine", test_engine)
+    monkeypatch.setattr("tests.test_ingest_weather.SessionLocal", TestSession)
+    Base.metadata.create_all(bind=test_engine)
     yield
-    Base.metadata.drop_all(bind=engine)
+    test_engine.dispose()
 
 
 @pytest.fixture

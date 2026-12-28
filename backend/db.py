@@ -12,9 +12,15 @@ DEFAULT_SQLITE_URL = f"sqlite:///{(Path(__file__).resolve().parent / 'app.db').a
 
 
 def _normalize_db_url(url: str) -> str:
-    """Normalize legacy postgres:// scheme to postgresql:// for SQLAlchemy."""
+    """Normalize postgres:// and postgresql:// URLs to postgresql+psycopg2://.
+
+    Explicit driver URLs (e.g. postgresql+psycopg://, postgresql+psycopg2://)
+    and non-Postgres schemes (e.g. sqlite:///) are left unchanged.
+    """
     if url.startswith("postgres://"):
-        return url.replace("postgres://", "postgresql://", 1)
+        return "postgresql+psycopg2://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg2://" + url[len("postgresql://"):]
     return url
 
 
@@ -41,11 +47,12 @@ DATABASE_URL = resolve_database_url()
 
 def create_db_engine(url: str = DATABASE_URL):
     """Create a SQLAlchemy engine configured for SQLite or PostgreSQL."""
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    normalized = _normalize_db_url(url)
+    connect_args = {"check_same_thread": False} if normalized.startswith("sqlite") else {}
     engine_kwargs = {"connect_args": connect_args}
-    if not url.startswith("sqlite"):
+    if not normalized.startswith("sqlite"):
         engine_kwargs["pool_pre_ping"] = True
-    return create_engine(url, **engine_kwargs)
+    return create_engine(normalized, **engine_kwargs)
 
 
 engine = create_db_engine(DATABASE_URL)

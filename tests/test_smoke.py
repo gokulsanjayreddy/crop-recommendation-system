@@ -1,21 +1,32 @@
-"""Smoke tests for FastAPI endpoints, configuration, and mocked HTTP calls."""
+"""Smoke tests for FastAPI endpoints, configuration, and database setup."""
+import os
 import pytest
 import httpx
-from unittest.mock import patch, MagicMock
+from sqlalchemy.orm import sessionmaker
+from fastapi.testclient import TestClient
 from backend.config import settings
+from backend.inference import legacy_artifacts_available, reset_ranker
+from backend.main import app
+
+_HAS_LEGACY_ARTIFACTS = legacy_artifacts_available()
+_HAS_FARMER_CSV = (settings.DATA_DIR / "farmer_seasons.csv").is_file()
 
 
 def test_config_settings():
     """Verify that pydantic-settings loads expected default keys and timeouts."""
+    from pathlib import Path
     assert settings.DATABASE_URL.startswith("sqlite:///") or "postgresql" in settings.DATABASE_URL
-    assert settings.MODEL_DIR.exists()
-    assert settings.DATA_DIR.exists()
+    assert settings.BASE_DIR.exists()
+    assert settings.FRONTEND_DIR.exists()
+    assert isinstance(settings.MODEL_DIR, Path)
+    assert isinstance(settings.DATA_DIR, Path)
     assert settings.HTTP_TIMEOUT > 0
     assert settings.OPEN_METEO_TIMEOUT > 0
     assert settings.NASA_POWER_TIMEOUT > 0
     assert settings.SOILGRIDS_TIMEOUT > 0
 
 
+@pytest.mark.skipif(not _HAS_LEGACY_ARTIFACTS, reason="Legacy data/*.csv or models/*.pkl not present")
 def test_get_meta(client):
     """Smoke test: GET /api/meta returns status 200 with soil_types, states, and crops."""
     response = client.get("/api/meta")
@@ -39,6 +50,7 @@ def test_get_meta(client):
     assert "Cotton" in crop_names
 
 
+@pytest.mark.skipif(not _HAS_LEGACY_ARTIFACTS, reason="Legacy data/*.csv or models/*.pkl not present")
 def test_post_recommend_sample(client):
     """Smoke test: POST /api/recommend with existing README sample payload."""
     payload = {
@@ -76,6 +88,7 @@ def test_post_recommend_sample(client):
     assert profits == sorted(profits, reverse=True)
 
 
+@pytest.mark.skipif(not _HAS_LEGACY_ARTIFACTS, reason="Legacy data/*.csv or models/*.pkl not present")
 def test_post_recommend_invalid_district(client):
     """POST /api/recommend with unknown district returns 404."""
     payload = {
@@ -126,6 +139,7 @@ def test_mocked_http_client_pattern():
         assert resp.json()["hourly"]["temperature_2m"] == [28.5, 29.0]
 
 
+@pytest.mark.skipif(not _HAS_FARMER_CSV, reason="farmer_seasons.csv not present")
 def test_get_history_seeded_farmer(client):
     """GET /api/history/{farmer_id} returns 200 with seeded history logs from CSV."""
     response = client.get("/api/history/F1001")
@@ -192,9 +206,13 @@ def test_database_url_resolution_and_engine():
     import sys
     from backend.db import create_db_engine, resolve_database_url, _normalize_db_url, DEFAULT_POSTGRES_URL
 
-    # Test normalization of legacy postgres:// scheme
-    assert _normalize_db_url("postgres://user:pass@host/db") == "postgresql://user:pass@host/db"
-    assert _normalize_db_url("postgresql://user:pass@host/db") == "postgresql://user:pass@host/db"
+    # Test normalization of postgres:// and postgresql:// to postgresql+psycopg2://
+    assert _normalize_db_url("postgres://user:pass@host/db") == "postgresql+psycopg2://user:pass@host/db"
+    assert _normalize_db_url("postgresql://user:pass@host/db") == "postgresql+psycopg2://user:pass@host/db"
+    # Explicit driver URLs and SQLite URLs are left unchanged
+    assert _normalize_db_url("postgresql+psycopg2://user:pass@host/db") == "postgresql+psycopg2://user:pass@host/db"
+    assert _normalize_db_url("postgresql+psycopg://user:pass@host/db") == "postgresql+psycopg://user:pass@host/db"
+    assert _normalize_db_url("sqlite:///backend/app.db") == "sqlite:///backend/app.db"
 
     # SQLite engine creation
     sqlite_engine = create_db_engine("sqlite:///:memory:")
@@ -236,6 +254,7 @@ def test_season_log_schema_ddl_compatibility():
     assert "farmer_id VARCHAR(32)" in sqlite_ddl
 
 
+@pytest.mark.skipif(not _HAS_FARMER_CSV, reason="farmer_seasons.csv not present")
 def test_seed_from_csv_idempotency():
     """Verify seed_from_csv idempotently loads data into an engine."""
     from backend.db import create_db_engine, Base, SeasonLog
@@ -258,48 +277,94 @@ def test_seed_from_csv_idempotency():
         assert second_count == initial_count
 
 
-def test_mocked_http_nasa_power_and_soilgrids():
-    """Verify mocked HTTP calls for NASA POWER and ISRIC SoilGrids APIs."""
-    nasa_data = {
-        "properties": {
-            "parameter": {
-                "T2M": {"20240101": 24.5, "20240102": 25.1},
-                "PRECTOTCORR": {"20240101": 0.0, "20240102": 1.2},
-            }
-        }
+def test_seed_from_csv_skips_when_missing(monkeypatch, tmp_path):
+    """Verify seed_from_csv is a safe no-op when farmer_seasons.csv is absent."""
+    from backend.db import create_db_engine, SeasonLog
+    from backend.routers.history import seed_from_csv
+
+    empty_data_dir = tmp_path / "data"
+    empty_data_dir.mkdir()
+    monkeypatch.setattr(settings, "DATA_DIR", empty_data_dir)
+
+    test_engine = create_db_engine("sqlite:///:memory:")
+    test_session = sessionmaker(bind=test_engine, autoflush=False)
+    seed_from_csv(target_engine=test_engine, session_factory=test_session)
+    with test_session() as session:
+        assert session.query(SeasonLog).count() == 0
+
+
+def test_app_starts_without_legacy_files(monkeypatch, tmp_path):
+    """App starts cleanly and non-legacy endpoints work when data/*.csv and models/*.pkl are absent."""
+    from backend.services import weather as weather_service
+
+    empty_data = tmp_path / "data"
+    empty_models = tmp_path / "models"
+    empty_data.mkdir()
+    empty_models.mkdir()
+
+    monkeypatch.setattr(settings, "DATA_DIR", empty_data)
+    monkeypatch.setattr(settings, "MODEL_DIR", empty_models)
+    reset_ranker()
+    weather_service.clear_cache()
+
+    fake_payload = {
+        "latitude": 16.19,
+        "longitude": 81.14,
+        "timezone": "Asia/Kolkata",
+        "current": {
+            "time": "2026-11-09T12:00",
+            "temperature_2m": 29.0,
+            "relative_humidity_2m": 70.0,
+            "precipitation": 0.0,
+        },
+        "daily": {
+            "time": ["2026-11-09"],
+            "temperature_2m_max": [31.0],
+            "temperature_2m_min": [22.0],
+            "precipitation_sum": [0.0],
+        },
     }
-    soilgrids_data = {
-        "properties": {
-            "layers": [
-                {"name": "phh2o", "depths": [{"label": "0-5cm", "values": {"mean": 68}}]},
-                {"name": "soc", "depths": [{"label": "0-5cm", "values": {"mean": 120}}]},
-            ]
-        }
-    }
 
-    def mock_transport_handler(request: httpx.Request) -> httpx.Response:
-        url_str = str(request.url)
-        if "power.larc.nasa.gov" in url_str:
-            return httpx.Response(200, json=nasa_data)
-        elif "rest.isric.org" in url_str:
-            return httpx.Response(200, json=soilgrids_data)
-        return httpx.Response(404, json={"error": "Not mocked"})
+    class FakeResp:
+        def raise_for_status(self):
+            return None
 
-    transport = httpx.MockTransport(mock_transport_handler)
-    with httpx.Client(transport=transport, timeout=settings.HTTP_TIMEOUT) as http_client:
-        nasa_resp = http_client.get(
-            "https://power.larc.nasa.gov/api/temporal/daily/point?parameters=T2M,PRECTOTCORR&community=AG&longitude=80.5&latitude=16.5&start=20240101&end=20240102&format=JSON"
-        )
-        assert nasa_resp.status_code == 200
-        assert nasa_resp.json()["properties"]["parameter"]["T2M"]["20240101"] == 24.5
+        def json(self):
+            return fake_payload
 
-        soil_resp = http_client.get(
-            "https://rest.isric.org/soilgrids/v2.0/properties/query?lon=80.5&lat=16.5&property=phh2o&property=soc"
-        )
-        assert soil_resp.status_code == 200
-        layers = soil_resp.json()["properties"]["layers"]
-        assert len(layers) == 2
-        assert layers[0]["name"] == "phh2o"
+    monkeypatch.setattr(weather_service.httpx, "get", lambda *a, **kw: FakeResp())
+
+    try:
+        with TestClient(app) as tc:
+            # Legacy recommend returns 503 with clear detail
+            rec_resp = tc.post("/api/recommend", json={
+                "farmer_id": "F1023",
+                "soil_type": "Black",
+                "state": "Maharashtra",
+                "district": "Nagpur",
+                "previous_crop": "Cotton",
+                "previous_outcome": "loss",
+            })
+            assert rec_resp.status_code == 503
+            assert "not present" in rec_resp.json()["detail"].lower()
+
+            # Non-legacy endpoints keep working
+            meta_resp = tc.get("/api/meta")
+            assert meta_resp.status_code == 200
+            assert len(meta_resp.json()["live_weather_districts"]) == 26
+            assert meta_resp.json()["states"] == {}
+
+            assert tc.get("/api/farmers").status_code == 200
+            assert tc.get("/api/farmers").json() == []
+            assert tc.get("/api/districts").status_code == 200
+            assert tc.get("/api/history/F1001").status_code == 200
+
+            wx_resp = tc.get("/api/live-weather", params={"district": "Krishna"})
+            assert wx_resp.status_code == 200
+            assert wx_resp.json()["district"] == "Krishna"
+    finally:
+        reset_ranker()
+        weather_service.clear_cache()
 
 
 def test_reference_points_schema_ddl():

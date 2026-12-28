@@ -1,7 +1,7 @@
 from fastapi import APIRouter
 import pandas as pd
 from backend.config import settings
-from backend.inference import get_ranker
+from backend.inference import get_ranker, LegacyModelUnavailableError
 from backend.services.weather import district_names
 
 router = APIRouter()
@@ -11,13 +11,23 @@ router = APIRouter()
 def farmers():
     """All known farmers with names - powers the name autocomplete."""
     path = settings.DATA_DIR / "farmers.csv"
+    if not path.is_file():
+        return []
     df = pd.read_csv(path)
     return df.to_dict(orient="records")
 
 
 @router.get("/api/meta")
 def meta():
-    ranker = get_ranker()
+    try:
+        ranker = get_ranker()
+    except LegacyModelUnavailableError:
+        return {
+            "soil_types": [],
+            "states": {},
+            "crops": [],
+            "live_weather_districts": district_names(),
+        }
     locs = ranker.data["soil_data"][["state", "district", "soil_type"]]
     states = {}
     for _, r in locs.iterrows():
