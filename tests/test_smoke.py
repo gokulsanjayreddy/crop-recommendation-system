@@ -384,100 +384,162 @@ def test_reference_points_schema_ddl():
 
 
 def test_get_districts_endpoint(client):
-    """GET /api/districts returns list of Andhra Pradesh district reference points."""
+    """GET /api/districts returns all 26 Andhra Pradesh district reference points."""
     response = client.get("/api/districts")
     assert response.status_code == 200
     data = response.json()
     assert isinstance(data, list)
-    if len(data) > 0:
-        first = data[0]
-        assert "district" in first
-        assert "lat" in first
-        assert "lon" in first
-        assert "source" in first
-        assert isinstance(first["lat"], float)
-        assert isinstance(first["lon"], float)
+    assert len(data) == 26
+    first = data[0]
+    assert "district" in first
+    assert "lat" in first
+    assert "lon" in first
+    assert "source" in first
+    assert isinstance(first["lat"], float)
+    assert isinstance(first["lon"], float)
+    meta_districts = client.get("/api/meta").json()["live_weather_districts"]
+    assert sorted(d["district"] for d in data) == sorted(meta_districts)
 
 
-def test_geo_ap_bounding_box():
-    """Verify approximate Andhra Pradesh bounding box check."""
-    from backend.geo import is_in_andhra_pradesh, check_ap_bounding_box
+def test_geo_ap_polygon_and_all_26_hqs():
+    """Verify polygon check rejects outside cities/ocean and accepts all 26 AP HQs."""
+    from backend.districts import DISTRICTS, resolve_district_name
+    from backend.geo import is_in_andhra_pradesh
 
-    # Inside AP coordinates
-    assert is_in_andhra_pradesh(16.5074, 80.6466) is True  # Vijayawada
-    assert is_in_andhra_pradesh(13.6355, 79.4199) is True  # Tirupati
-    assert check_ap_bounding_box(17.6801, 83.2016) is True  # Visakhapatnam
-    assert check_ap_bounding_box(14.6778, 77.6081) is True  # Ananthapuramu
+    # All 26 district HQs must be inside the AP polygon
+    assert len(DISTRICTS) == 26
+    for info in DISTRICTS:
+        assert is_in_andhra_pradesh(info.fallback_lat, info.fallback_lon) is True, info.district
 
-    # Outside AP coordinates
+    # Outside AP points (including points inside a naive bbox)
+    assert is_in_andhra_pradesh(13.0827, 80.2707) is False  # Chennai
+    assert is_in_andhra_pradesh(12.9716, 77.5946) is False  # Bengaluru
+    assert is_in_andhra_pradesh(17.3850, 78.4867) is False  # Hyderabad (inside naive bbox!)
+    assert is_in_andhra_pradesh(16.0000, 83.0000) is False  # Bay of Bengal (inside naive bbox!)
+    assert is_in_andhra_pradesh(15.0000, 82.0000) is False  # Bay of Bengal
     assert is_in_andhra_pradesh(28.6139, 77.2090) is False  # New Delhi
-    assert is_in_andhra_pradesh(19.0760, 72.8777) is False  # Mumbai
-    assert check_ap_bounding_box(51.5074, -0.1278) is False  # London
+
+    # Anantapur aliases must all resolve to canonical name
+    assert resolve_district_name("Anantapur") == "Anantapuramu"
+    assert resolve_district_name("Anantapuramu") == "Anantapuramu"
+    assert resolve_district_name("Ananthapuramu") == "Anantapuramu"
 
 
-def test_geo_nearest_point():
-    """Verify nearest_point helper calculates correct distances and nearest district."""
-    from backend.geo import nearest_point, haversine_distance_km
-
-    mock_points = [
-        {"district": "NTR", "lat": 16.5074, "lon": 80.6466, "source": "open-meteo"},
-        {"district": "Visakhapatnam", "lat": 17.6801, "lon": 83.2016, "source": "open-meteo"},
-        {"district": "Tirupati", "lat": 13.6355, "lon": 79.4199, "source": "open-meteo"},
-    ]
-
-    # Location very close to Vijayawada
-    res = nearest_point(16.51, 80.65, points=mock_points)
-    assert res is not None
-    assert res["district"] == "NTR"
-    assert res["distance_km"] < 10.0
-
-    # Location near Visakhapatnam
-    res_vizag = nearest_point(17.70, 83.22, points=mock_points)
-    assert res_vizag is not None
-    assert res_vizag["district"] == "Visakhapatnam"
-    assert res_vizag["distance_km"] < 10.0
-
-    # Test empty candidates
-    assert nearest_point(16.0, 80.0, points=[]) is None
-
-
-def test_ingest_points_mocked_http():
-    """Verify python -m backend.ingest points pipeline using mocked Open-Meteo geocoding API."""
+def test_geo_nearest_point_with_db():
+    """Verify nearest_point uses DB reference_points and respects AP polygon."""
     from backend.db import create_db_engine, Base, ReferencePoint
-    from backend.ingest import ingest_points, AP_DISTRICTS
-    from sqlalchemy.orm import sessionmaker
+    from backend.geo import nearest_point
 
     test_engine = create_db_engine("sqlite:///:memory:")
     Base.metadata.create_all(test_engine)
-    test_session = sessionmaker(bind=test_engine, autoflush=False)
+    TestSession = sessionmaker(bind=test_engine, autoflush=False)
+
+    with TestSession() as session:
+        session.add_all([
+            ReferencePoint(district="NTR", lat=16.5074, lon=80.6466, source="open-meteo-geocoding"),
+            ReferencePoint(district="Visakhapatnam", lat=17.6801, lon=83.2016, source="open-meteo-geocoding"),
+            ReferencePoint(district="Tirupati", lat=13.6355, lon=79.4199, source="open-meteo-geocoding"),
+        ])
+        session.commit()
+
+        # Inside AP near Vijayawada
+        res = nearest_point(16.51, 80.65, db=session)
+        assert res is not None
+        assert res["district"] == "NTR"
+        assert res["distance_km"] < 10.0
+
+        # Inside AP near Visakhapatnam
+        res_vizag = nearest_point(17.70, 83.22, db=session)
+        assert res_vizag is not None
+        assert res_vizag["district"] == "Visakhapatnam"
+
+        # Outside AP rejected via polygon
+        assert nearest_point(17.3850, 78.4867, db=session) is None  # Hyderabad
+        assert nearest_point(13.0827, 80.2707, db=session) is None  # Chennai
+
+    # Test empty candidates
+    assert nearest_point(16.5074, 80.6466, points=[]) is None
+
+
+def test_ingest_points_mocked_http(capsys):
+    """Verify python -m backend.ingest points validates AP admin1, polygon, and 40 km bound."""
+    from backend.db import create_db_engine, Base, ReferencePoint
+    from backend.districts import DISTRICTS
+    from backend.ingest import ingest_points, SOURCE_FALLBACK, SOURCE_GEOCODING
+
+    test_engine = create_db_engine("sqlite:///:memory:")
+    Base.metadata.create_all(test_engine)
+    TestSession = sessionmaker(bind=test_engine, autoflush=False)
+
+    # Map every query alias to the district's fallback coordinate (+0.002 deg)
+    # EXCEPT test specific failure cases for two districts:
+    # - Kurnool: geocoding returns Telangana admin1 -> must fall back
+    # - Tirupati: geocoding returns Chennai (outside AP & >40km) -> must fall back
+    query_coords = {}
+    for d in DISTRICTS:
+        for q in d.geocoding_queries():
+            query_coords[q] = (d.fallback_lat + 0.002, d.fallback_lon + 0.002, "Andhra Pradesh")
 
     def mock_geocoding_handler(request: httpx.Request) -> httpx.Response:
-        name_param = request.url.params.get("name", "Unknown")
-        # Return mock AP response for all districts except one failure test
-        if name_param == "FAIL_DISTRICT":
-            return httpx.Response(200, json={"results": []})
+        name_param = request.url.params.get("name", "")
+        if name_param == "Kurnool":
+            # Must be rejected because admin1 != "Andhra Pradesh"
+            return httpx.Response(200, json={
+                "results": [{
+                    "name": "Kurnool",
+                    "latitude": 15.8289,
+                    "longitude": 78.0360,
+                    "country_code": "IN",
+                    "admin1": "Telangana",
+                }]
+            })
+        if name_param == "Tirupati":
+            # Must be rejected because outside AP polygon and >40km away
+            return httpx.Response(200, json={
+                "results": [{
+                    "name": "Tirupati",
+                    "latitude": 13.0827,
+                    "longitude": 80.2707,
+                    "country_code": "IN",
+                    "admin1": "Andhra Pradesh",
+                }]
+            })
+        lat, lon, admin1 = query_coords[name_param]
         return httpx.Response(200, json={
             "results": [{
                 "name": name_param,
-                "latitude": 16.5,
-                "longitude": 80.5,
+                "latitude": lat,
+                "longitude": lon,
                 "country_code": "IN",
-                "admin1": "Andhra Pradesh",
+                "admin1": admin1,
             }]
         })
 
     transport = httpx.MockTransport(mock_geocoding_handler)
     mock_client = httpx.Client(transport=transport, timeout=5.0)
 
-    with test_session() as session:
-        saved, failed = ingest_points(db=session, client=mock_client, verbose=False)
-        assert len(saved) == len(AP_DISTRICTS)
-        assert len(failed) == 0
+    with TestSession() as session:
+        saved, fallbacks = ingest_points(db=session, client=mock_client, verbose=False)
+        assert len(saved) == len(DISTRICTS) == 26
+        assert sorted(fallbacks) == ["Kurnool", "Tirupati"]
 
-        # Verify records in database
-        count = session.query(ReferencePoint).count()
-        assert count == len(AP_DISTRICTS)
+        captured = capsys.readouterr()
+        assert "WARNING: Kurnool" in captured.out
+        assert "WARNING: Tirupati" in captured.out
+
+        assert session.query(ReferencePoint).count() == 26
         ntr_pt = session.query(ReferencePoint).filter_by(district="NTR").first()
         assert ntr_pt is not None
-        assert ntr_pt.lat == 16.5
-        assert ntr_pt.source == "open-meteo"
+        assert ntr_pt.source == SOURCE_GEOCODING
+
+        kurnool_pt = session.query(ReferencePoint).filter_by(district="Kurnool").first()
+        assert kurnool_pt.source == SOURCE_FALLBACK
+        tirupati_pt = session.query(ReferencePoint).filter_by(district="Tirupati").first()
+        assert tirupati_pt.source == SOURCE_FALLBACK
+
+        # Live weather resolver reads the same reference_points DB row
+        from backend.services.weather import resolve_district
+        canon, rlat, rlon = resolve_district("Vijayawada", db=session)
+        assert canon == "NTR"
+        assert rlat == pytest.approx(ntr_pt.lat)
+        assert rlon == pytest.approx(ntr_pt.lon)

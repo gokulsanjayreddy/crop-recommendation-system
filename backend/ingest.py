@@ -10,160 +10,49 @@ from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.db import SessionLocal, ReferencePoint, WeatherDaily, init_db
+from backend.districts import DISTRICTS, DistrictInfo, point_in_ap
+from backend.geo import haversine_distance_km
 
-# 26 districts of Andhra Pradesh after the April 2022 reorganization with their headquarters
-AP_DISTRICTS: List[Dict[str, Any]] = [
-    {
-        "district": "Alluri Sitharama Raju",
-        "headquarters": "Paderu",
-        "aliases": ["Paderu", "Alluri Sitharama Raju"],
-    },
-    {
-        "district": "Anakapalli",
-        "headquarters": "Anakapalli",
-        "aliases": ["Anakapalle", "Anakapalli"],
-    },
-    {
-        "district": "Ananthapuramu",
-        "headquarters": "Anantapur",
-        "aliases": ["Anantapur", "Ananthapuramu"],
-    },
-    {
-        "district": "Annamayya",
-        "headquarters": "Rayachoti",
-        "aliases": ["Rayachoti", "Annamayya"],
-    },
-    {
-        "district": "Bapatla",
-        "headquarters": "Bapatla",
-        "aliases": ["Bapatla"],
-    },
-    {
-        "district": "Chittoor",
-        "headquarters": "Chittoor",
-        "aliases": ["Chittoor"],
-    },
-    {
-        "district": "Dr. B.R. Ambedkar Konaseema",
-        "headquarters": "Amalapuram",
-        "aliases": ["Amalapuram", "Konaseema", "Dr. B.R. Ambedkar Konaseema"],
-    },
-    {
-        "district": "East Godavari",
-        "headquarters": "Rajamahendravaram",
-        "aliases": ["Rajamahendravaram", "Rajahmundry", "East Godavari"],
-    },
-    {
-        "district": "Eluru",
-        "headquarters": "Eluru",
-        "aliases": ["Eluru"],
-    },
-    {
-        "district": "Guntur",
-        "headquarters": "Guntur",
-        "aliases": ["Guntur"],
-    },
-    {
-        "district": "Kakinada",
-        "headquarters": "Kakinada",
-        "aliases": ["Kakinada"],
-    },
-    {
-        "district": "Krishna",
-        "headquarters": "Machilipatnam",
-        "aliases": ["Machilipatnam", "Krishna"],
-    },
-    {
-        "district": "Kurnool",
-        "headquarters": "Kurnool",
-        "aliases": ["Kurnool"],
-    },
-    {
-        "district": "Nandyal",
-        "headquarters": "Nandyal",
-        "aliases": ["Nandyal"],
-    },
-    {
-        "district": "NTR",
-        "headquarters": "Vijayawada",
-        "aliases": ["Vijayawada", "NTR"],
-    },
-    {
-        "district": "Palnadu",
-        "headquarters": "Narasaraopet",
-        "aliases": ["Narasaraopet", "Palnadu"],
-    },
-    {
-        "district": "Parvathipuram Manyam",
-        "headquarters": "Parvatipuram",
-        "aliases": ["Parvatipuram", "Parvathipuram", "Parvathipuram Manyam"],
-    },
-    {
-        "district": "Prakasam",
-        "headquarters": "Ongole",
-        "aliases": ["Ongole", "Prakasam"],
-    },
-    {
-        "district": "Sri Potti Sriramulu Nellore",
-        "headquarters": "Nellore",
-        "aliases": ["Nellore", "Sri Potti Sriramulu Nellore"],
-    },
-    {
-        "district": "Sri Sathya Sai",
-        "headquarters": "Puttaparthi",
-        "aliases": ["Puttaparthi", "Sri Sathya Sai"],
-    },
-    {
-        "district": "Srikakulam",
-        "headquarters": "Srikakulam",
-        "aliases": ["Srikakulam"],
-    },
-    {
-        "district": "Tirupati",
-        "headquarters": "Tirupati",
-        "aliases": ["Tirupati"],
-    },
-    {
-        "district": "Visakhapatnam",
-        "headquarters": "Visakhapatnam",
-        "aliases": ["Visakhapatnam"],
-    },
-    {
-        "district": "Vizianagaram",
-        "headquarters": "Vizianagaram",
-        "aliases": ["Vizianagaram"],
-    },
-    {
-        "district": "West Godavari",
-        "headquarters": "Bhimavaram",
-        "aliases": ["Bhimavaram", "West Godavari"],
-    },
-    {
-        "district": "YSR Kadapa",
-        "headquarters": "Kadapa",
-        "aliases": ["Kadapa", "Cuddapah", "YSR Kadapa"],
-    },
-]
+# Canonical 26 districts imported from backend.districts (single source of truth)
+AP_DISTRICTS = DISTRICTS
 
 OPEN_METEO_GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
+GEOCODING_MAX_DISTANCE_KM = 40.0
+SOURCE_GEOCODING = "open-meteo-geocoding"
+SOURCE_FALLBACK = "fallback-table"
 
 
 def resolve_district_coordinates(
-    district_info: Dict[str, Any],
+    district_info: DistrictInfo | Dict[str, Any],
     client: Optional[httpx.Client] = None,
-) -> Optional[Tuple[float, float, str]]:
+) -> Tuple[float, float, str]:
+    """Resolve coordinates for a district via Open-Meteo Geocoding API.
+
+    Accepts only results with admin1 == "Andhra Pradesh" that lie inside the
+    AP boundary polygon and within 40 km of the fallback coordinate. Falls
+    back to the canonical fallback coordinate with a printed warning otherwise.
     """
-    Resolve coordinates for a district via Open-Meteo Geocoding API.
-    Returns (latitude, longitude, source) or None if resolution fails.
-    """
+    if isinstance(district_info, DistrictInfo):
+        district_name = district_info.district
+        fallback_lat = district_info.fallback_lat
+        fallback_lon = district_info.fallback_lon
+        queries = district_info.geocoding_queries()
+    else:
+        district_name = district_info["district"]
+        fallback_lat = float(district_info["fallback_lat"])
+        fallback_lon = float(district_info["fallback_lon"])
+        queries = list(dict.fromkeys(
+            [district_info.get("headquarters", district_name), *district_info.get("aliases", []), district_name]
+        ))
+
     timeout = getattr(settings, "OPEN_METEO_TIMEOUT", 10.0)
     close_client = False
     if client is None:
         client = httpx.Client(timeout=timeout)
         close_client = True
 
+    last_rejection = "no admin1 == 'Andhra Pradesh' match"
     try:
-        queries = district_info.get("aliases", [district_info["headquarters"]])
         for query in queries:
             params = {
                 "name": query,
@@ -174,31 +63,33 @@ def resolve_district_coordinates(
             try:
                 response = client.get(OPEN_METEO_GEOCODING_URL, params=params)
                 if response.status_code != 200:
+                    last_rejection = f"HTTP {response.status_code}"
                     continue
-                data = response.json().get("results", [])
-                # Filter for matches in India and preferably Andhra Pradesh
-                ap_matches = [
-                    r
-                    for r in data
-                    if r.get("country_code") == "IN"
-                    and (
-                        r.get("admin1") == "Andhra Pradesh"
-                        or "Andhra Pradesh" in (r.get("admin1") or "")
-                    )
-                ]
-                if ap_matches:
-                    match = ap_matches[0]
-                    return float(match["latitude"]), float(match["longitude"]), "open-meteo"
-
-                # Fallback to general Indian match if no explicit AP admin1 label
-                in_matches = [r for r in data if r.get("country_code") == "IN"]
-                if in_matches:
-                    match = in_matches[0]
-                    return float(match["latitude"]), float(match["longitude"]), "open-meteo"
-            except Exception:
-                pass
+                data = response.json().get("results") or []
+                ap_matches = [r for r in data if r.get("admin1") == "Andhra Pradesh"]
+                for match in ap_matches:
+                    lat = float(match["latitude"])
+                    lon = float(match["longitude"])
+                    if not point_in_ap(lat, lon):
+                        last_rejection = f"candidate ({lat:.4f}, {lon:.4f}) is outside AP polygon"
+                        continue
+                    dist_km = haversine_distance_km(lat, lon, fallback_lat, fallback_lon)
+                    if dist_km > GEOCODING_MAX_DISTANCE_KM:
+                        last_rejection = (
+                            f"candidate ({lat:.4f}, {lon:.4f}) is {dist_km:.1f} km "
+                            f"from fallback (> {GEOCODING_MAX_DISTANCE_KM:.0f} km)"
+                        )
+                        continue
+                    return lat, lon, SOURCE_GEOCODING
+            except Exception as exc:
+                last_rejection = str(exc)
             time.sleep(0.05)
-        return None
+
+        print(
+            f"WARNING: {district_name}: Open-Meteo geocoding did not yield a valid AP point "
+            f"({last_rejection}); using fallback-table ({fallback_lat:.4f}, {fallback_lon:.4f})"
+        )
+        return fallback_lat, fallback_lon, SOURCE_FALLBACK
     finally:
         if close_client:
             client.close()
@@ -209,9 +100,9 @@ def ingest_points(
     client: Optional[httpx.Client] = None,
     verbose: bool = True,
 ) -> Tuple[List[ReferencePoint], List[str]]:
-    """
-    Ingest reference coordinates for all 26 Andhra Pradesh districts.
-    Saves to the reference_points table and returns (saved_records, failed_districts).
+    """Ingest reference coordinates for all 26 Andhra Pradesh districts.
+
+    Saves to the reference_points table and returns (saved_records, fallback_districts).
     """
     close_db = False
     if db is None:
@@ -219,54 +110,51 @@ def ingest_points(
         close_db = True
 
     try:
-        # Ensure reference_points table exists
         init_db(target_engine=db.get_bind())
 
         saved_records: List[ReferencePoint] = []
-        failed_districts: List[str] = []
+        fallback_districts: List[str] = []
 
         if verbose:
             print(f"Resolving coordinates for {len(AP_DISTRICTS)} Andhra Pradesh districts...")
 
         for item in AP_DISTRICTS:
-            district_name = item["district"]
-            hq_name = item["headquarters"]
-            coords = resolve_district_coordinates(item, client=client)
+            district_name = item.district
+            hq_name = item.headquarters
+            lat, lon, source = resolve_district_coordinates(item, client=client)
 
-            if coords:
-                lat, lon, source = coords
-                # Check if district already exists in DB (idempotent upsert)
-                existing = (
-                    db.query(ReferencePoint)
-                    .filter(ReferencePoint.district == district_name)
-                    .first()
-                )
-                if existing:
-                    existing.lat = lat
-                    existing.lon = lon
-                    existing.source = source
-                    ref_point = existing
-                else:
-                    ref_point = ReferencePoint(
-                        district=district_name,
-                        lat=lat,
-                        lon=lon,
-                        source=source,
-                    )
-                    db.add(ref_point)
-                db.commit()
-                db.refresh(ref_point)
-                saved_records.append(ref_point)
-                if verbose:
-                    print(
-                        f"  [OK] {district_name:<28} (HQ: {hq_name:<18}) -> lat={lat:.4f}, lon={lon:.4f}"
-                    )
+            existing = (
+                db.query(ReferencePoint)
+                .filter(ReferencePoint.district == district_name)
+                .first()
+            )
+            if existing:
+                existing.lat = lat
+                existing.lon = lon
+                existing.source = source
+                ref_point = existing
             else:
-                failed_districts.append(district_name)
-                if verbose:
-                    print(f"  [FAILED] Could not resolve coordinates for {district_name}")
+                ref_point = ReferencePoint(
+                    district=district_name,
+                    lat=lat,
+                    lon=lon,
+                    source=source,
+                )
+                db.add(ref_point)
+            db.commit()
+            db.refresh(ref_point)
+            saved_records.append(ref_point)
 
-        return saved_records, failed_districts
+            if source == SOURCE_FALLBACK:
+                fallback_districts.append(district_name)
+            if verbose:
+                tag = "OK" if source == SOURCE_GEOCODING else "FALLBACK"
+                print(
+                    f"  [{tag}] {district_name:<28} (HQ: {hq_name:<18}) -> "
+                    f"lat={lat:.4f}, lon={lon:.4f} ({source})"
+                )
+
+        return saved_records, fallback_districts
     finally:
         if close_db:
             db.close()
@@ -278,12 +166,12 @@ def main():
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    points_parser = subparsers.add_parser(
+    subparsers.add_parser(
         "points",
         help="Build Andhra Pradesh district reference points via Open-Meteo Geocoding API",
     )
 
-    weather_parser = subparsers.add_parser(
+    subparsers.add_parser(
         "weather",
         help="Ingest historical weather data from Open-Meteo archive (ERA5) for all AP districts",
     )
@@ -291,17 +179,19 @@ def main():
     args = parser.parse_args()
 
     if args.command == "points":
-        saved, failed = ingest_points(verbose=True)
+        saved, fallbacks = ingest_points(verbose=True)
         print("\n" + "=" * 60)
-        print(f"Ingestion summary: {len(saved)}/{len(AP_DISTRICTS)} districts populated.")
-        if failed:
-            print(f"WARNING: The following {len(failed)} district(s) failed to resolve:")
-            for f in failed:
+        print(
+            f"Ingestion summary: {len(saved)}/{len(AP_DISTRICTS)} districts populated "
+            f"({len(saved) - len(fallbacks)} geocoded, {len(fallbacks)} fallback-table)."
+        )
+        if fallbacks:
+            print(f"WARNING: Fallback coordinates used for {len(fallbacks)} district(s):")
+            for f in fallbacks:
                 print(f"  - {f}")
-            sys.exit(1)
         else:
-            print("SUCCESS: All Andhra Pradesh district reference points resolved and saved.")
-            sys.exit(0)
+            print("SUCCESS: All Andhra Pradesh district reference points resolved via Open-Meteo.")
+        sys.exit(0)
 
     if args.command == "weather":
         ingest_weather(verbose=True)

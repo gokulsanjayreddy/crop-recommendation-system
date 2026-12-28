@@ -1,34 +1,21 @@
-"""Spatial and geographic helpers for Andhra Pradesh grid."""
+"""Spatial and geographic helpers for the Andhra Pradesh grid."""
 import math
 from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
-from backend.db import SessionLocal, ReferencePoint
 
-# Approximate geographic bounding box for Andhra Pradesh (post-2022 reorganization)
-AP_BOUNDING_BOX = {
-    "min_lat": 12.5,
-    "max_lat": 20.0,
-    "min_lon": 76.5,
-    "max_lon": 85.0,
-}
+from backend import db as db_mod
+from backend.db import ReferencePoint
+from backend.districts import point_in_ap
 
 
 def is_in_andhra_pradesh(lat: float, lon: float) -> bool:
-    """Check if given coordinates fall within the approximate Andhra Pradesh bounding box."""
-    return (
-        AP_BOUNDING_BOX["min_lat"] <= lat <= AP_BOUNDING_BOX["max_lat"]
-        and AP_BOUNDING_BOX["min_lon"] <= lon <= AP_BOUNDING_BOX["max_lon"]
-    )
-
-
-def check_ap_bounding_box(lat: float, lon: float) -> bool:
-    """Alias for is_in_andhra_pradesh."""
-    return is_in_andhra_pradesh(lat, lon)
+    """Check if given coordinates fall inside the Andhra Pradesh boundary polygon."""
+    return point_in_ap(lat, lon)
 
 
 def haversine_distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Calculate the great-circle distance between two points on the Earth in kilometers."""
-    R = 6371.0  # Earth radius in kilometers
+    """Calculate the great-circle distance between two points on Earth in kilometers."""
+    r_earth = 6371.0
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     dphi = math.radians(lat2 - lat1)
     dlambda = math.radians(lon2 - lon1)
@@ -37,7 +24,7 @@ def haversine_distance_km(lat1: float, lon1: float, lat2: float, lon2: float) ->
         + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
     )
     c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
-    return R * c
+    return r_earth * c
 
 
 def nearest_point(
@@ -46,16 +33,20 @@ def nearest_point(
     db: Optional[Session] = None,
     points: Optional[List[Any]] = None,
 ) -> Optional[Dict[str, Any]]:
+    """Find the nearest reference point to (lat, lon) using DB reference_points.
+
+    Returns None if (lat, lon) is outside the Andhra Pradesh polygon or if no
+    reference points are available.
     """
-    Find the nearest reference point (district headquarters) to the given (lat, lon).
-    Returns a dict with district, lat, lon, source, and distance_km.
-    """
+    if not is_in_andhra_pradesh(lat, lon):
+        return None
+
     candidates = points
     close_db = False
 
     if candidates is None:
         if db is None:
-            db = SessionLocal()
+            db = db_mod.SessionLocal()
             close_db = True
         try:
             candidates = db.query(ReferencePoint).all()
@@ -73,7 +64,7 @@ def nearest_point(
         pt_lat = pt.lat if hasattr(pt, "lat") else pt["lat"]
         pt_lon = pt.lon if hasattr(pt, "lon") else pt["lon"]
         pt_dist_name = pt.district if hasattr(pt, "district") else pt["district"]
-        pt_src = pt.source if hasattr(pt, "source") else pt.get("source", "open-meteo")
+        pt_src = pt.source if hasattr(pt, "source") else pt.get("source", "open-meteo-geocoding")
 
         dist = haversine_distance_km(lat, lon, pt_lat, pt_lon)
         if dist < min_dist:
@@ -87,4 +78,3 @@ def nearest_point(
             }
 
     return best_pt
-

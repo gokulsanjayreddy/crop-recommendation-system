@@ -107,8 +107,9 @@ def test_district_request_and_parsing(monkeypatch):
     assert call["url"] == weather.OPEN_METEO_FORECAST_URL
     assert call["timeout"] == weather.HTTP_TIMEOUT_SECONDS
     params = call["params"]
-    assert params["latitude"] == pytest.approx(weather.AP_DISTRICTS["Krishna"][0])
-    assert params["longitude"] == pytest.approx(weather.AP_DISTRICTS["Krishna"][1])
+    _, expected_lat, expected_lon = weather.resolve_district("Krishna")
+    assert params["latitude"] == pytest.approx(expected_lat)
+    assert params["longitude"] == pytest.approx(expected_lon)
     assert params["current"] == "temperature_2m,relative_humidity_2m,precipitation"
     assert params["daily"] == (
         "temperature_2m_max,temperature_2m_min,precipitation_sum"
@@ -127,6 +128,9 @@ def test_district_request_and_parsing(monkeypatch):
         ("dr. b.r. ambedkar konaseema", "Dr. B.R. Ambedkar Konaseema"),
         ("Chittoor district", "Chittoor"),
         ("  SRIKAKULAM  ", "Srikakulam"),
+        ("Anantapur", "Anantapuramu"),
+        ("Anantapuramu", "Anantapuramu"),
+        ("Ananthapuramu", "Anantapuramu"),
     ],
 )
 def test_district_aliases(monkeypatch, alias, expected):
@@ -193,6 +197,8 @@ def test_point_inside_ap(monkeypatch):
     [
         (17.3850, 78.4867),   # Hyderabad, Telangana
         (13.0827, 80.2707),   # Chennai, Tamil Nadu
+        (12.9716, 77.5946),   # Bengaluru, Karnataka
+        (16.0000, 83.0000),   # Bay of Bengal
         (28.6139, 77.2090),   # New Delhi
         (15.0, 70.0),         # Arabian Sea
     ],
@@ -215,6 +221,8 @@ def test_point_outside_ap_rejected(monkeypatch, lat, lon):
         (14.6819, 77.6006, True),    # Anantapur
         (17.3850, 78.4867, False),   # Hyderabad
         (12.9716, 77.5946, False),   # Bengaluru
+        (13.0827, 80.2707, False),   # Chennai
+        (16.0000, 83.0000, False),   # Bay of Bengal
         (21.1458, 79.0882, False),   # Nagpur
     ],
 )

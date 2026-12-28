@@ -1,10 +1,19 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 import pandas as pd
+from sqlalchemy.orm import Session
 from backend.config import settings
+from backend.db import get_db, ReferencePoint
+from backend.districts import district_names
 from backend.inference import get_ranker, LegacyModelUnavailableError
-from backend.services.weather import district_names
 
 router = APIRouter()
+
+
+def _live_weather_districts(db: Session) -> list[str]:
+    rows = db.query(ReferencePoint.district).order_by(ReferencePoint.district).all()
+    if rows:
+        return [r[0] for r in rows]
+    return district_names()
 
 
 @router.get("/api/farmers")
@@ -18,7 +27,8 @@ def farmers():
 
 
 @router.get("/api/meta")
-def meta():
+def meta(db: Session = Depends(get_db)):
+    live_districts = _live_weather_districts(db)
     try:
         ranker = get_ranker()
     except LegacyModelUnavailableError:
@@ -26,7 +36,7 @@ def meta():
             "soil_types": [],
             "states": {},
             "crops": [],
-            "live_weather_districts": district_names(),
+            "live_weather_districts": live_districts,
         }
     locs = ranker.data["soil_data"][["state", "district", "soil_type"]]
     states = {}
@@ -38,4 +48,4 @@ def meta():
               "season": r["season"]} for _, r in master.iterrows()]
     return {"soil_types": sorted(locs["soil_type"].unique().tolist()),
             "states": states, "crops": crops,
-            "live_weather_districts": district_names()}
+            "live_weather_districts": live_districts}
